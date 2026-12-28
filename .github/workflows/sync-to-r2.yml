@@ -14,6 +14,13 @@ env:
   R2_BUCKET: s3://transkey-releases
   KEEP_VERSIONS: 3
 
+# One run after the other: two at the same time would mix their files in the
+# bucket root. Without `queue: max` (room for 100) a waiting run is dropped
+# when the next one arrives.
+concurrency:
+  group: sync-to-r2
+  queue: max
+
 jobs:
   sync:
     runs-on: ubuntu-latest
@@ -44,7 +51,25 @@ jobs:
           aws s3 sync ./assets ${{ env.R2_BUCKET }}/v${VER}/ \
             --endpoint-url https://${{ secrets.R2_ACCOUNT_ID }}.r2.cloudflarestorage.com
 
+      # The bucket root belongs to the release that GitHub marks as the latest.
+      # A run for another one (an old run started again, an older tag by hand)
+      # only fills its own v<X.Y.Z>/. To go back to an older version, mark its
+      # release as the latest on GitHub first, then run this for its tag.
+      - name: Check whether this is the latest release
+        id: latest
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG="${{ inputs.tag || github.ref_name }}"
+          LATEST=$(gh release view --repo trucb1203981/transkey-desktop-releases --json tagName --jq .tagName)
+          if [ "$TAG" = "$LATEST" ]; then
+            echo "root=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "::notice::$TAG is not the latest release ($LATEST), so the update files in the bucket root stay as they are."
+          fi
+
       - name: Upload latest update files to R2 root (for electron-updater)
+        if: steps.latest.outputs.root == 'true'
         run: |
           ENDPOINT="https://${{ secrets.R2_ACCOUNT_ID }}.r2.cloudflarestorage.com"
           # electron-updater (generic provider) fetches latest-mac.yml from the
@@ -62,6 +87,7 @@ jobs:
           done
 
       - name: Prune previous versions' update files from the R2 root
+        if: steps.latest.outputs.root == 'true'
         run: |
           ENDPOINT="https://${{ secrets.R2_ACCOUNT_ID }}.r2.cloudflarestorage.com"
           TAG="${{ inputs.tag || github.ref_name }}"
